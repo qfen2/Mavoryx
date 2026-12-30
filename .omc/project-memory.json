@@ -1,0 +1,165 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1798450790802,
+  "projectRoot": "C:\\Users\\liukk\\Downloads\\Mavoryx",
+  "techStack": {
+    "languages": [
+      {
+        "name": "Python",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "pyproject.toml"
+        ]
+      }
+    ],
+    "frameworks": [
+      {
+        "name": "fastapi",
+        "version": null,
+        "category": "backend"
+      },
+      {
+        "name": "pytest",
+        "version": null,
+        "category": "testing"
+      }
+    ],
+    "packageManager": null,
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": null,
+    "testCommand": "pytest",
+    "lintCommand": "ruff check",
+    "devCommand": null,
+    "scripts": {}
+  },
+  "conventions": {
+    "namingStyle": "snake_case",
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "app",
+      "tests"
+    ],
+    "gitBranches": null
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "ai_science_video_backend.egg-info": {
+      "path": "ai_science_video_backend.egg-info",
+      "purpose": null,
+      "fileCount": 5,
+      "lastAccessed": 1798450790679,
+      "keyFiles": [
+        "dependency_links.txt",
+        "PKG-INFO",
+        "requires.txt",
+        "SOURCES.txt",
+        "top_level.txt"
+      ]
+    },
+    "app": {
+      "path": "app",
+      "purpose": "Application code",
+      "fileCount": 5,
+      "lastAccessed": 1798450790700,
+      "keyFiles": [
+        "db.py",
+        "main.py",
+        "models.py",
+        "schemas.py",
+        "__init__.py"
+      ]
+    },
+    "mavoryx.egg-info": {
+      "path": "mavoryx.egg-info",
+      "purpose": null,
+      "fileCount": 5,
+      "lastAccessed": 1798450790702,
+      "keyFiles": [
+        "dependency_links.txt",
+        "PKG-INFO",
+        "requires.txt",
+        "SOURCES.txt",
+        "top_level.txt"
+      ]
+    },
+    "tests": {
+      "path": "tests",
+      "purpose": "Test files",
+      "fileCount": 1,
+      "lastAccessed": 1798450790704,
+      "keyFiles": [
+        "test_api.py"
+      ]
+    },
+    "__pycache__": {
+      "path": "__pycache__",
+      "purpose": null,
+      "fileCount": 1,
+      "lastAccessed": 1798450790706,
+      "keyFiles": [
+        "test_llm.cpython-312-pytest-9.2.0.pyc"
+      ]
+    },
+    "app\\api": {
+      "path": "app\\api",
+      "purpose": "API routes",
+      "fileCount": 2,
+      "lastAccessed": 1798450790719,
+      "keyFiles": [
+        "routes.py",
+        "__init__.py"
+      ]
+    },
+    "app\\schemas": {
+      "path": "app\\schemas",
+      "purpose": "Schema definitions",
+      "fileCount": 2,
+      "lastAccessed": 1798450790720,
+      "keyFiles": [
+        "video.py",
+        "__init__.py"
+      ]
+    },
+    "app\\services": {
+      "path": "app\\services",
+      "purpose": "Business logic services",
+      "fileCount": 5,
+      "lastAccessed": 1798450790720,
+      "keyFiles": [
+        "generation.py",
+        "llm.py",
+        "script_service.py"
+      ]
+    }
+  },
+  "hotPaths": [
+    {
+      "path": "app\\core\\config.py",
+      "accessCount": 2,
+      "lastAccessed": 1798450834300,
+      "type": "directory"
+    },
+    {
+      "path": ".env",
+      "accessCount": 2,
+      "lastAccessed": 1798450845760,
+      "type": "file"
+    },
+    {
+      "path": "app\\main.py",
+      "accessCount": 1,
+      "lastAccessed": 1798450824454,
+      "type": "file"
+    }
+  ],
+  "userDirectives": []
+}

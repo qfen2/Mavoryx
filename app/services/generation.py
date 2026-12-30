@@ -1,0 +1,92 @@
+import asyncio
+from datetime import datetime, timezone
+from sqlalchemy import select, func
+from app.db import SessionLocal
+from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion
+from app.schemas import Storyboard
+from app.services.llm import complete_json
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+async def set_task(task_id: str, **values):
+    async with SessionLocal() as db:
+        task = await db.get(GenerationTask, task_id)
+        if task:
+            for key, value in values.items():
+                setattr(task, key, value)
+            await db.commit()
+
+async def run_generation(task_id: str):
+    async with SessionLocal() as db:
+        task = await db.get(GenerationTask, task_id)
+        if not task or task.status == "cancelled":
+            return
+        project = await db.get(Project, task.project_id)
+        if not project:
+            await set_task(task_id, status="failed", error_message="项目不存在")
+            return
+        project_data = {
+            "id": project.id, "title": project.title, "topic": project.topic,
+            "description": project.description, "duration": project.target_duration,
+            "task_type": task.task_type,
+        }
+        task.status = "processing"
+        task.progress = 5
+        task.current_step = "准备生成参数"
+        task.started_at = utcnow()
+        await db.commit()
+
+    try:
+        if task.task_type == "content":
+            await set_task(task_id, progress=20, current_step="生成知识提纲与旁白")
+            result, model, usage = await complete_json(
+                "你是一名严谨的中文科普内容策划。只返回 JSON，不要 Markdown。"
+                "结构必须包含 title, research_outline(数组), key_points(数组), "
+                "explanation_logic(数组), narration(字符串), estimated_duration(数字), "
+                "fact_check_notes(数组)。不要编造来源；不确定的事实放入 fact_check_notes。",
+                f"请为以下视频项目生成内容：{project_data}",
+            )
+            required = ["title", "research_outline", "key_points", "explanation_logic", "narration"]
+            missing = [k for k in required if k not in result]
+            if missing:
+                raise ValueError(f"内容结果缺少字段：{', '.join(missing)}")
+            async with SessionLocal() as db:
+                db.add(GeneratedContent(project_id=project_data["id"], task_id=task_id,
+                                        content_json=result, model=model, token_usage=usage))
+                await db.commit()
+        elif task.task_type == "storyboard":
+            async with SessionLocal() as db:
+                latest = await db.scalar(select(GeneratedContent).where(
+                    GeneratedContent.project_id == project_data["id"]
+                ).order_by(GeneratedContent.created_at.desc()).limit(1))
+            if not latest:
+                raise ValueError("请先完成知识内容生成，再生成分镜。")
+            await set_task(task_id, progress=20, current_step="根据旁白生成分镜")
+            result, model, usage = await complete_json(
+                "你是专业科普视频分镜师。只返回 JSON。输出结构："
+                '{"title":"", "total_duration":60, "scenes":[{"scene_id":"scene_01",'
+                '"sequence":1,"duration":10,"narration":"","visual_description":"",'
+                '"visual_type":"illustration","camera":"", "text_overlays":[], "assets":[]}]}。'
+                "场景时长总和必须严格等于 total_duration，visual_type 只能是 "
+                "illustration/diagram/text/chart/footage/animation。",
+                f"项目：{project_data}\n知识内容：{latest.content_json}",
+            )
+            storyboard = Storyboard.model_validate(result)
+            async with SessionLocal() as db:
+                current = await db.scalar(select(func.max(StoryboardVersion.version)).where(
+                    StoryboardVersion.project_id == project_data["id"]
+                ))
+                db.add(StoryboardVersion(project_id=project_data["id"], version=(current or 0)+1,
+                                         storyboard_json=storyboard.model_dump()))
+                await db.commit()
+        else:
+            raise ValueError(f"不支持的任务类型：{task.task_type}")
+        await set_task(task_id, status="completed", progress=100, current_step="已完成",
+                       completed_at=utcnow(), error_message=None)
+    except asyncio.CancelledError:
+        await set_task(task_id, status="cancelled", current_step="已取消", completed_at=utcnow())
+        raise
+    except Exception as exc:
+        await set_task(task_id, status="failed", progress=0, current_step="生成失败",
+                       error_message=str(exc), completed_at=utcnow())
