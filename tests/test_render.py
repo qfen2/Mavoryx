@@ -11,9 +11,9 @@ from httpx import ASGITransport, AsyncClient
 from app.db import Base, engine
 from app.main import app
 from app.schemas import Storyboard
+from app.services.aspect import aspect_to_size
 from app.services.render_service import RenderService, render_output_path
 from app.services.renderers.hyperframes import (
-    ASPECT_RATIOS,
     resolve_resolution,
     shot_progress,
 )
@@ -76,7 +76,8 @@ async def test_render_subtitle_card_pipeline(tmp_path):
     # v1 扁平输入归一化后：每个场景合成 1 个镜头
     assert result["shots"] == 2
     assert result["duration"] == pytest.approx(6)
-    assert (result["width"], result["height"]) == ASPECT_RATIOS["16:9"]
+    # v1 输入无 aspect_ratio → 渲染统一兜底默认 9:16
+    assert (result["width"], result["height"]) == aspect_to_size("9:16")
     # 任务进度推进逻辑：镜头循环 20→90，最后进入合成阶段
     assert events[0] == (20, "渲染镜头 1/2")
     assert events[1] == (55, "渲染镜头 2/2")
@@ -93,10 +94,13 @@ def test_shot_progress_mapping():
 
 
 def test_resolve_resolution():
-    assert resolve_resolution({"aspect_ratio": "9:16"}, None) == (1080, 1920)
-    assert resolve_resolution({"aspect_ratio": "4:3"}, None) == (1440, 1080)
-    assert resolve_resolution({}, "竖屏短视频，画面比例 9:16") == (1080, 1920)
-    assert resolve_resolution({}, None) == (1920, 1080)
+    assert resolve_resolution({"aspect_ratio": "9:16"}) == (1080, 1920)
+    assert resolve_resolution({"aspect_ratio": "4:3"}) == (1440, 1080)
+    # 等价写法（斜杠）经 normalize_aspect 归一化
+    assert resolve_resolution({"aspect_ratio": "16/9"}) == (1920, 1080)
+    # None/缺省 → 统一默认 9:16；description 不再参与解析（fallback 已上移到生成阶段）
+    assert resolve_resolution({}, None) == (1080, 1920)
+    assert resolve_resolution({}, "横屏，画面比例 16:9") == (1080, 1920)
 
 
 def test_render_output_path_convention():

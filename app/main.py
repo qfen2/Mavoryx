@@ -3,11 +3,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router
 from app.core.config import settings
-from app.db import init_db
+from app.db import engine, init_db
+from app.migrations import ensure_storyboard_version_constraint
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    # 增量迁移：为 storyboard_versions 补 (project_id, version) 唯一约束（幂等）。
+    await ensure_storyboard_version_constraint(engine)
     yield
 
 app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)

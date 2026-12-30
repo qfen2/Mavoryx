@@ -14,12 +14,22 @@ from app.schemas import (
     StoryboardSave,
     TaskOut,
 )
-from app.services.generation import run_generation
+from app.services.generation import VersionConflictError, run_generation, save_storyboard_version
 from app.services.render_service import render_output_path
+from app.services.aspect import normalize_aspect
 from app.core.config import settings
 
 router = APIRouter()
 _running: dict[str, asyncio.Task] = {}
+
+
+def _spawn_generation(task_id: str) -> None:
+    """启动生成任务并登记到 _running；任务结束（完成/失败/取消）时自动清理登记。"""
+    handle = asyncio.create_task(run_generation(task_id))
+    _running[task_id] = handle
+    handle.add_done_callback(
+        lambda _handle, task_id=task_id: _running.pop(task_id, None),
+    )
 
 @router.get("/health")
 async def health():
@@ -81,7 +91,7 @@ async def create_task(project_id: str, task_type: str, db: AsyncSession):
     db.add(task)
     await db.commit()
     await db.refresh(task)
-    _running[task.id] = asyncio.create_task(run_generation(task.id))
+    _spawn_generation(task.id)
     return task
 
 @router.get("/projects/{project_id}/tasks")
@@ -156,7 +166,7 @@ async def retry_task(task_id: str, db: AsyncSession = Depends(get_db)):
     db.add(new)
     await db.commit()
     await db.refresh(new)
-    _running[new.id] = asyncio.create_task(run_generation(new.id))
+    _spawn_generation(new.id)
     return new
 
 @router.get("/projects/{project_id}/content")
@@ -174,6 +184,9 @@ async def get_storyboard(project_id: str, db: AsyncSession = Depends(get_db)):
     if not row: raise HTTPException(404, "尚无分镜")
     # 旧版本可能是 v1 扁平结构：归一化为合法 v2 形状后返回（不改动已存数据）。
     storyboard = Storyboard.model_validate(row.storyboard_json)
+    # 读时归一化：历史数据 aspect_ratio 可能为 None → 填统一默认画幅。
+    if storyboard.aspect_ratio is None:
+        storyboard.aspect_ratio = normalize_aspect(None)
     return {"id": row.id, "version": row.version,
             "storyboard": storyboard.model_dump(by_alias=True),
             "created_at": row.created_at}
@@ -181,11 +194,10 @@ async def get_storyboard(project_id: str, db: AsyncSession = Depends(get_db)):
 @router.put("/projects/{project_id}/storyboard")
 async def save_storyboard(project_id: str, payload: StoryboardSave, db: AsyncSession = Depends(get_db)):
     if not await db.get(Project, project_id): raise HTTPException(404, "项目不存在")
-    current = await db.scalar(select(func.max(StoryboardVersion.version)).where(
-        StoryboardVersion.project_id == project_id))
-    row = StoryboardVersion(project_id=project_id, version=(current or 0)+1,
-                            storyboard_json=payload.storyboard.model_dump(by_alias=True))
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
+    try:
+        row = await save_storyboard_version(
+            db, project_id, payload.storyboard.model_dump(by_alias=True),
+        )
+    except VersionConflictError:
+        raise HTTPException(409, "版本冲突，请重试")
     return {"id": row.id, "version": row.version, "storyboard": row.storyboard_json}

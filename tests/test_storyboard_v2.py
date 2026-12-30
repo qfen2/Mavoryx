@@ -44,7 +44,6 @@ V2_STORYBOARD = {
             "narration": "黑洞是引力极强的致密天体，连光都无法逃脱。",
             "visual_description": "深空中的黑色天体与发光吸积盘",
             "visual_type": "illustration",
-            "narration_segment": None,
             "shots": [
                 {
                     "shot_id": "scene_01-shot1",
@@ -195,6 +194,85 @@ def test_v2_subtitle_out_beyond_shot_duration_rejected():
         Storyboard.model_validate(invalid)
 
 
+def test_v2_aspect_ratio_invalid_rejected():
+    invalid = copy.deepcopy(V2_STORYBOARD)
+    invalid["aspect_ratio"] = "21:9"
+    with pytest.raises(ValidationError):
+        Storyboard.model_validate(invalid)
+
+
+def test_v2_aspect_ratio_equivalents_roundtrip():
+    """三种画幅 + 等价写法：校验通过且往返序列化输出规范值。"""
+    for raw, normalized in [
+        ("16:9", "16:9"), ("16/9", "16:9"), (" 16 : 9 ", "16:9"),
+        ("9:16", "9:16"), ("1:1", "1:1"), ("4:3", "4:3"),
+    ]:
+        data = copy.deepcopy(V2_STORYBOARD)
+        data["aspect_ratio"] = raw
+        storyboard = Storyboard.model_validate(data)
+        assert storyboard.aspect_ratio == normalized
+        assert storyboard.model_dump(by_alias=True)["aspect_ratio"] == normalized
+
+
+def test_v2_aspect_ratio_none_allowed():
+    """schema 层 None 允许；默认逻辑由消费方 normalize_aspect 兜底。"""
+    storyboard = Storyboard.model_validate(V1_STORYBOARD)
+    assert storyboard.aspect_ratio is None
+
+
+def test_v2_narration_segments_mismatch_rejected():
+    """所有 shots 都有 segment 时，拼接必须等于 scene.narration。"""
+    invalid = copy.deepcopy(V2_STORYBOARD)
+    invalid["scenes"][0]["shots"][0]["narration_segment"] = "黑洞是致密天体，"
+    with pytest.raises(ValidationError):
+        Storyboard.model_validate(invalid)
+
+
+def test_v2_narration_segments_partial_missing_allowed():
+    """部分 shots 缺 segment → 不校验（V2 fixture 的 scene_02 即该形态）。"""
+    storyboard = Storyboard.model_validate(V2_STORYBOARD)
+    assert storyboard.scenes[1].shots[1].narration_segment is None
+
+
+def test_v2_narration_segments_whitespace_insensitive():
+    """拼接一致性比较忽略空白字符。"""
+    data = copy.deepcopy(V2_STORYBOARD)
+    data["scenes"][0]["shots"][0]["narration_segment"] = " 黑洞是引力极强的致密天体，"
+    data["scenes"][0]["narration"] = "黑洞是引力极强的致密天体， 连光都无法逃脱。"
+    storyboard = Storyboard.model_validate(data)
+    assert storyboard.scenes[0].shots[0].narration_segment == " 黑洞是引力极强的致密天体，"
+
+
+def test_v2_scene_level_narration_segment_dropped():
+    """场景级 narration_segment 已删除：旧数据中的多余键被忽略，输出不含该字段。"""
+    data = copy.deepcopy(V2_STORYBOARD)
+    data["scenes"][0]["narration_segment"] = "旧字段"
+    storyboard = Storyboard.model_validate(data)
+    dumped_scene = storyboard.model_dump(by_alias=True)["scenes"][0]
+    assert "narration_segment" not in dumped_scene
+
+
+def test_v2_subtitle_overlap_rejected():
+    invalid = copy.deepcopy(V2_STORYBOARD)
+    invalid["scenes"][0]["shots"][0]["subtitles"] = [
+        {"text": "第一句", "in": 0, "out": 0.6},
+        {"text": "第二句", "in": 0.4, "out": 1.0},
+    ]
+    with pytest.raises(ValidationError):
+        Storyboard.model_validate(invalid)
+
+
+def test_v2_subtitle_adjacent_allowed():
+    """前后相接（out == 后一条 in）不算重叠。"""
+    valid = copy.deepcopy(V2_STORYBOARD)
+    valid["scenes"][0]["shots"][0]["subtitles"] = [
+        {"text": "第一句", "in": 0, "out": 0.5},
+        {"text": "第二句", "in": 0.5, "out": 1.0},
+    ]
+    storyboard = Storyboard.model_validate(valid)
+    assert len(storyboard.scenes[0].shots[0].subtitles) == 2
+
+
 def test_v1_legacy_normalizes_to_v2():
     storyboard = Storyboard.model_validate(V1_STORYBOARD)
     assert storyboard.audio is None
@@ -221,12 +299,12 @@ def test_v1_legacy_normalizes_to_v2():
     assert shot.subtitles[1].end_s == pytest.approx(3.0)
     assert all(subtitle.style == "caption" for subtitle in shot.subtitles)
 
-    # assets(list[str]) → AssetSpec
+    # assets(list[str]) → AssetSpec；v1 字符串只说明需求、未定生成方式 → undecided
     assert len(shot.assets) == 1
     assert isinstance(shot.assets[0], AssetSpec)
     assert shot.assets[0].asset_id == "a1"
     assert shot.assets[0].type == "image"
-    assert shot.assets[0].generation_method == "none"
+    assert shot.assets[0].generation_method == "undecided"
     assert shot.assets[0].requirement == "黑洞插画"
     assert shot.assets[0].status == "pending"
 
@@ -294,5 +372,8 @@ async def test_api_put_v1_get_v2():
 
         fetched = await client.get(f"/api/v1/projects/{project_id}/storyboard")
         assert fetched.status_code == 200
-        # GET 再次返回合法 v2 形状，且与持久化内容一致
-        assert fetched.json()["storyboard"] == storyboard
+        # GET 再次返回合法 v2 形状；aspect_ratio 为 None 时读时归一化填充默认 9:16
+        assert storyboard["aspect_ratio"] is None  # PUT 响应保留存储原值
+        expected = copy.deepcopy(storyboard)
+        expected["aspect_ratio"] = "9:16"
+        assert fetched.json()["storyboard"] == expected

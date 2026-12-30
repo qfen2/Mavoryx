@@ -6,7 +6,6 @@ camera.movement != "固定" 时通过 ffmpeg zoompan 给该段加克制的 Ken B
 """
 
 import asyncio
-import re
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from app.services.aspect import aspect_to_size, normalize_aspect
 from app.services.renderers.base import Renderer
 
 # 放映室主题配色：暖炭背景 + 琥珀强调 + 纸感暖白文字
@@ -23,13 +23,6 @@ TEXT_COLOR = "#eae0cd"
 DIM_COLOR = "#8a7f6d"
 
 FONT_PATH = Path("C:/Windows/Fonts/msyh.ttc")  # 微软雅黑，ttc 内含 Bold face 索引
-
-ASPECT_RATIOS: dict[str, tuple[int, int]] = {
-    "9:16": (1080, 1920),
-    "16:9": (1920, 1080),
-    "1:1": (1080, 1080),
-    "4:3": (1440, 1080),
-}
 
 ProgressCallback = Callable[[int, str], Awaitable[None]]
 
@@ -46,13 +39,15 @@ def shot_progress(index: int, total: int) -> int:
     return min(int(20 + 70 * index / total), 90)
 
 
-def resolve_resolution(storyboard: dict, description: str | None) -> tuple[int, int]:
-    """从 storyboard.aspect_ratio 或项目描述中解析分辨率，默认 16:9。"""
-    ratio = storyboard.get("aspect_ratio")
-    if not ratio and description:
-        match = re.search(r"(9:16|16:9|1:1|4:3)", description)
-        ratio = match.group(1) if match else None
-    return ASPECT_RATIOS.get(str(ratio), ASPECT_RATIOS["16:9"])
+def resolve_resolution(storyboard: dict, description: str | None = None) -> tuple[int, int]:
+    """渲染画幅以 storyboard.aspect_ratio 为唯一权威。
+
+    None / 非法值经 aspect.normalize_aspect 统一兜底为默认 9:16。
+    项目 description 的「视频比例」fallback 已上移到生成分镜阶段
+    （generation.resolve_project_aspect 在生成时持久化进 storyboard_json），
+    渲染器不再自行解析 description。
+    """
+    return aspect_to_size(normalize_aspect(storyboard.get("aspect_ratio")))
 
 
 def _ken_burns_expressions(movement: str, frames: int) -> tuple[str, str, str]:
@@ -80,26 +75,45 @@ def _ken_burns_expressions(movement: str, frames: int) -> tuple[str, str, str]:
     return zoom_in, center_x, center_y
 
 
-def _shot_subtitle_lines(shot: dict, scene: dict) -> list[str]:
-    """镜头字幕文案：优先 shot.subtitles 逐条，其次 shot.narration_segment，最后 scene.narration。"""
-    texts = []
+def _main_subtitle_text(shot: dict) -> str:
+    """主字幕：取该 shot 覆盖时长最大的 subtitle 的 text（并列取 in 靠前的）。
+
+    已知限制（mp4 字幕剩余问题）：当前 mp4 是「静态字幕卡」管线——每个镜头只
+    绘制一张 PNG，整段显示同一画面，因此无法按字幕各自的 in/out 时间轴逐条
+    切换叠印。mp4 逐字幕时间轴渲染未实现（受静态卡限制），这里采用主字幕策略：
+    只显示覆盖时长最大的一条字幕，其余字幕不叠印。
+    """
+    best_text = ""
+    best_key: tuple[float, float] | None = None
     for subtitle in shot.get("subtitles") or []:
-        if isinstance(subtitle, dict):
-            text = str(subtitle.get("text") or "").strip()
-            if text:
-                texts.append(text)
-    if not texts:
+        if not isinstance(subtitle, dict):
+            continue
+        text = str(subtitle.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            start_s = float(subtitle.get("in") or 0)
+            end_s = float(subtitle.get("out") or 0)
+        except (TypeError, ValueError):
+            start_s, end_s = 0.0, 0.0
+        # 覆盖时长最大者优先；并列时 in 靠前者优先。
+        key = (max(end_s - start_s, 0.0), -start_s)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_text = text
+    return best_text
+
+
+def _shot_subtitle_lines(shot: dict, scene: dict) -> list[str]:
+    """卡面字幕文案，兜底链：主字幕（最长覆盖）→ shot.narration_segment → scene.narration。
+
+    兜底链与前端放映厅的链路语义对齐；卡面只显示主字幕 + 镜头信息行。
+    """
+    text = _main_subtitle_text(shot)
+    if not text:
         fallback = shot.get("narration_segment") or scene.get("narration") or ""
-        if str(fallback).strip():
-            texts = [str(fallback)]
-    lines: list[str] = []
-    for text in texts:
-        lines.extend(_wrap_text(text, NARRATION_CHARS_PER_LINE, NARRATION_MAX_LINES))
-        if len(lines) >= NARRATION_MAX_LINES:
-            break
-    if len(lines) > NARRATION_MAX_LINES:
-        lines = lines[:NARRATION_MAX_LINES]
-        lines[-1] = lines[-1][: NARRATION_CHARS_PER_LINE - 1] + "…"
+        text = str(fallback).strip()
+    lines = _wrap_text(text, NARRATION_CHARS_PER_LINE, NARRATION_MAX_LINES)
     return lines or [""]
 
 
@@ -250,7 +264,9 @@ class HyperFramesRenderer(Renderer):
         heading = str(scene.get("visual_description") or "").strip()[:16]
         draw.text((center_x, height * 0.27), heading, font=heading_font,
                   fill=TEXT_COLOR, anchor="mm")
-        # 字幕：优先 shot.subtitles 逐条文案，其次 narration_segment，最后场景旁白
+        # 字幕：主字幕策略——只显示覆盖时长最大的一条（其余不叠印），兜底链
+        # 主字幕 → narration_segment → 场景旁白；mp4 逐字幕时间轴渲染未实现（见
+        # _main_subtitle_text 的已知限制说明）。
         lines = _shot_subtitle_lines(shot, scene)
         line_height = int(width * 0.036 * 1.7)
         block_top = height * 0.56 - (len(lines) - 1) * line_height / 2
