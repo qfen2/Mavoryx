@@ -5,7 +5,7 @@ from pathlib import Path
 
 from app.core.config import PROJECT_ROOT
 from app.services.renderers.base import Renderer
-from app.services.renderers.hyperframes import HyperFramesRenderer, scene_progress  # noqa: F401
+from app.services.renderers.hyperframes import HyperFramesRenderer, shot_progress  # noqa: F401
 
 RENDER_DIR = PROJECT_ROOT / "data" / "renders"
 

@@ -1,7 +1,8 @@
-"""HyperFrames 渲染器 v0：字幕卡视频管线（Pillow 逐场景绘制 + ffmpeg 合成）。
+"""HyperFrames 渲染器 v0：字幕卡视频管线（Pillow 逐镜头绘制 + ffmpeg 合成）。
 
-v0 先落地无配音的字幕卡渲染：每个场景绘制一张静态 PNG 字幕卡，
-按场景时长编码为 30fps H.264 视频段，再按 sequence 顺序拼接成 MP4。
+v0 先落地无配音的字幕卡渲染：每个镜头绘制一张 PNG 字幕卡，
+按镜头时长编码为 30fps H.264 视频段，再按 sequence 顺序拼接成 MP4。
+camera.movement != "固定" 时通过 ffmpeg zoompan 给该段加克制的 Ken Burns 动效。
 """
 
 import asyncio
@@ -35,9 +36,13 @@ ProgressCallback = Callable[[int, str], Awaitable[None]]
 NARRATION_CHARS_PER_LINE = 18
 NARRATION_MAX_LINES = 6
 
+FPS = 30
+KEN_BURNS_ZOOM = 0.08  # 动效幅度小而克制：zoom 从 1.0 到 1.08
+KEN_BURNS_MOVEMENTS = ("推", "拉", "摇", "移", "跟")
 
-def scene_progress(index: int, total: int) -> int:
-    """场景循环阶段的进度映射：开始渲染第 index 个场景时为 20 + 70*index/total。"""
+
+def shot_progress(index: int, total: int) -> int:
+    """镜头循环阶段的进度映射：开始渲染第 index 个镜头时为 20 + 70*index/total。"""
     return min(int(20 + 70 * index / total), 90)
 
 
@@ -48,6 +53,54 @@ def resolve_resolution(storyboard: dict, description: str | None) -> tuple[int, 
         match = re.search(r"(9:16|16:9|1:1|4:3)", description)
         ratio = match.group(1) if match else None
     return ASPECT_RATIOS.get(str(ratio), ASPECT_RATIOS["16:9"])
+
+
+def _ken_burns_expressions(movement: str, frames: int) -> tuple[str, str, str]:
+    """camera.movement → zoompan 的 z/x/y 表达式（on 从 0 线性推进到 frames-1）。
+
+    推→缓慢放大；拉→缩小；摇→横移；移→纵移；跟→放大+横移。
+    z/x/y 以逗号顺序返回。"""
+    denom = max(frames - 1, 1)
+    zoom_in = f"1+{KEN_BURNS_ZOOM}*on/{denom}"
+    zoom_out = f"{1 + KEN_BURNS_ZOOM}-{KEN_BURNS_ZOOM}*on/{denom}"
+    constant_zoom = f"{1 + KEN_BURNS_ZOOM}"
+    center_x = "iw/2-(iw/zoom/2)"
+    center_y = "ih/2-(ih/zoom/2)"
+    pan_x = f"(iw-iw/zoom)*on/{denom}"
+    pan_y = f"(ih-ih/zoom)*on/{denom}"
+    if movement == "拉":
+        return zoom_out, center_x, center_y
+    if movement == "摇":  # 横移
+        return constant_zoom, pan_x, center_y
+    if movement == "移":  # 纵移
+        return constant_zoom, center_x, pan_y
+    if movement == "跟":  # 放大 + 横移
+        return zoom_in, pan_x, center_y
+    # 推：缓慢放大
+    return zoom_in, center_x, center_y
+
+
+def _shot_subtitle_lines(shot: dict, scene: dict) -> list[str]:
+    """镜头字幕文案：优先 shot.subtitles 逐条，其次 shot.narration_segment，最后 scene.narration。"""
+    texts = []
+    for subtitle in shot.get("subtitles") or []:
+        if isinstance(subtitle, dict):
+            text = str(subtitle.get("text") or "").strip()
+            if text:
+                texts.append(text)
+    if not texts:
+        fallback = shot.get("narration_segment") or scene.get("narration") or ""
+        if str(fallback).strip():
+            texts = [str(fallback)]
+    lines: list[str] = []
+    for text in texts:
+        lines.extend(_wrap_text(text, NARRATION_CHARS_PER_LINE, NARRATION_MAX_LINES))
+        if len(lines) >= NARRATION_MAX_LINES:
+            break
+    if len(lines) > NARRATION_MAX_LINES:
+        lines = lines[:NARRATION_MAX_LINES]
+        lines[-1] = lines[-1][: NARRATION_CHARS_PER_LINE - 1] + "…"
+    return lines or [""]
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
@@ -97,7 +150,16 @@ class HyperFramesRenderer(Renderer):
             raise ValueError("storyboard 中没有场景，无法渲染")
         scenes = sorted(scenes, key=lambda s: s.get("sequence", 0))
         width, height = resolve_resolution(storyboard, description)
-        total = len(scenes)
+
+        # 展开为 (scene_index, shot_no, shots_in_scene, scene, shot) 卡片序列。
+        shot_cards: list[tuple[int, int, int, dict, dict]] = []
+        for scene_index, scene in enumerate(scenes):
+            shots = sorted(scene.get("shots") or [], key=lambda s: s.get("sequence", 0))
+            if not shots:
+                raise ValueError(f"场景 {scene.get('scene_id', scene_index)} 没有镜头，无法渲染")
+            for shot_no, shot in enumerate(shots, start=1):
+                shot_cards.append((scene_index, shot_no, len(shots), scene, shot))
+        total = len(shot_cards)
 
         async def report(progress: int, step: str) -> None:
             if on_progress:
@@ -108,21 +170,25 @@ class HyperFramesRenderer(Renderer):
             work = Path(tmp)
             segments: list[Path] = []
             cumulative = 0.0
-            for index, scene in enumerate(scenes):
-                duration = float(scene.get("duration") or 0)
+            for index, (scene_index, shot_no, shots_in_scene, scene, shot) in enumerate(shot_cards):
+                duration = float(shot.get("duration") or 0)
                 if duration <= 0:
-                    raise ValueError(f"场景 {scene.get('scene_id', index)} 时长无效：{duration}")
-                await report(scene_progress(index, total), f"渲染场景 {index + 1}/{total}")
+                    raise ValueError(f"镜头 {shot.get('shot_id', index)} 时长无效：{duration}")
+                await report(shot_progress(index, total), f"渲染镜头 {index + 1}/{total}")
                 t_in, t_out = cumulative, cumulative + duration
                 cumulative = t_out
-                frame_path = work / f"scene_{index:03d}.png"
-                segment_path = work / f"scene_{index:03d}.mp4"
+                frame_path = work / f"shot_{index:03d}.png"
+                segment_path = work / f"shot_{index:03d}.mp4"
+                camera = shot.get("camera") or {}
+                movement = str(camera.get("movement") or "固定")
                 await asyncio.to_thread(
-                    self._draw_scene_card,
-                    storyboard, scene, index, total, width, height, t_in, t_out, frame_path,
+                    self._draw_shot_card,
+                    storyboard, scene, scene_index, shot, shot_no,
+                    len(scenes), shots_in_scene, width, height, t_in, t_out, frame_path,
                 )
                 await asyncio.to_thread(
-                    self._encode_segment, frame_path, segment_path, duration, width, height,
+                    self._encode_segment,
+                    frame_path, segment_path, duration, width, height, movement,
                 )
                 segments.append(segment_path)
             await report(90, "合成视频片段")
@@ -131,18 +197,22 @@ class HyperFramesRenderer(Renderer):
             "output_path": str(output_path),
             "width": width,
             "height": height,
-            "scenes": total,
+            "scenes": len(scenes),
+            "shots": total,
             "duration": cumulative,
         }
 
     # ---- 同步绘制 / 编码段（通过 asyncio.to_thread 调用，避免阻塞事件循环） ----
 
-    def _draw_scene_card(
+    def _draw_shot_card(
         self,
         storyboard: dict,
         scene: dict,
-        index: int,
-        total: int,
+        scene_index: int,
+        shot: dict,
+        shot_no: int,
+        scene_total: int,
+        shots_in_scene: int,
         width: int,
         height: int,
         t_in: float,
@@ -164,9 +234,10 @@ class HyperFramesRenderer(Renderer):
             (center_x, height * 0.06), str(storyboard.get("title") or ""),
             font=title_font, fill=DIM_COLOR, anchor="mm",
         )
-        # 场景编号（mono 风格）
+        # 场景编号 + 镜头编号（mono 风格）
         draw.text(
-            (center_x, height * 0.15), f"场景 {index + 1:02d}/{total:02d}",
+            (center_x, height * 0.15),
+            f"场景 {scene_index + 1:02d}/{scene_total:02d} · 镜头 {shot_no:02d}/{shots_in_scene:02d}",
             font=number_font, fill=ACCENT_COLOR, anchor="mm",
         )
         # 琥珀短分隔线
@@ -179,11 +250,8 @@ class HyperFramesRenderer(Renderer):
         heading = str(scene.get("visual_description") or "").strip()[:16]
         draw.text((center_x, height * 0.27), heading, font=heading_font,
                   fill=TEXT_COLOR, anchor="mm")
-        # 旁白：逐字换行，居中偏下
-        lines = _wrap_text(
-            str(scene.get("narration") or ""),
-            NARRATION_CHARS_PER_LINE, NARRATION_MAX_LINES,
-        )
+        # 字幕：优先 shot.subtitles 逐条文案，其次 narration_segment，最后场景旁白
+        lines = _shot_subtitle_lines(shot, scene)
         line_height = int(width * 0.036 * 1.7)
         block_top = height * 0.56 - (len(lines) - 1) * line_height / 2
         for offset, line in enumerate(lines):
@@ -191,7 +259,18 @@ class HyperFramesRenderer(Renderer):
                 (center_x, block_top + offset * line_height), line,
                 font=body_font, fill=TEXT_COLOR, anchor="mm",
             )
-        # 底部时间码
+        # 镜头信息行：景别·运镜·机位角度
+        camera = shot.get("camera") or {}
+        camera_info = "·".join(str(part) for part in (
+            camera.get("shot_size") or "中景",
+            camera.get("movement") or "固定",
+            camera.get("angle") or "平视",
+        ))
+        draw.text(
+            (center_x, height * 0.80), camera_info,
+            font=tc_font, fill=ACCENT_COLOR, anchor="mm",
+        )
+        # 底部时间码（全局按 shot 序累加）
         draw.text(
             (center_x, height * 0.94), f"TC {_timecode(t_in)} → {_timecode(t_out)}",
             font=tc_font, fill=DIM_COLOR, anchor="mm",
@@ -201,17 +280,43 @@ class HyperFramesRenderer(Renderer):
         image.save(frame_path, format="PNG")
 
     def _encode_segment(
-        self, frame_path: Path, segment_path: Path, duration: float, width: int, height: int,
+        self,
+        frame_path: Path,
+        segment_path: Path,
+        duration: float,
+        width: int,
+        height: int,
+        movement: str = "固定",
     ) -> None:
-        self._run_subprocess([
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-loop", "1", "-i", str(frame_path),
-            "-t", f"{duration:.3f}",
-            "-vf", f"scale={width}:{height}:flags=lanczos,format=yuv420p",
-            "-r", "30",
-            "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
-            str(segment_path),
-        ])
+        frames = max(1, round(duration * FPS))
+        if movement in KEN_BURNS_MOVEMENTS and frames >= 2:
+            zoom, x_expr, y_expr = _ken_burns_expressions(movement, frames)
+            # 先放大 2 倍再 zoompan，缓解整像素步进的抖动
+            vf = (
+                f"scale={width * 2}:{height * 2}:flags=lanczos,"
+                f"zoompan=z='{zoom}':x='{x_expr}':y='{y_expr}'"
+                f":d={frames}:s={width}x{height}:fps={FPS},"
+                f"format=yuv420p"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", str(frame_path),
+                "-vf", vf,
+                "-r", str(FPS),
+                "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
+                str(segment_path),
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-loop", "1", "-i", str(frame_path),
+                "-t", f"{duration:.3f}",
+                "-vf", f"scale={width}:{height}:flags=lanczos,format=yuv420p",
+                "-r", str(FPS),
+                "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
+                str(segment_path),
+            ]
+        self._run_subprocess(cmd)
 
     def _concat_segments(self, segments: list[Path], list_path: Path, output_path: Path) -> None:
         list_path.write_text(

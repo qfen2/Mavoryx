@@ -5,7 +5,15 @@ from sqlalchemy import select, func, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion
-from app.schemas import ProjectCreate, ProjectUpdate, ProjectOut, TaskOut, GenerateRequest, StoryboardSave
+from app.schemas import (
+    GenerateRequest,
+    ProjectCreate,
+    ProjectOut,
+    ProjectUpdate,
+    Storyboard,
+    StoryboardSave,
+    TaskOut,
+)
 from app.services.generation import run_generation
 from app.services.render_service import render_output_path
 from app.core.config import settings
@@ -164,7 +172,10 @@ async def get_storyboard(project_id: str, db: AsyncSession = Depends(get_db)):
     row = await db.scalar(select(StoryboardVersion).where(
         StoryboardVersion.project_id == project_id).order_by(desc(StoryboardVersion.version)).limit(1))
     if not row: raise HTTPException(404, "尚无分镜")
-    return {"id": row.id, "version": row.version, "storyboard": row.storyboard_json,
+    # 旧版本可能是 v1 扁平结构：归一化为合法 v2 形状后返回（不改动已存数据）。
+    storyboard = Storyboard.model_validate(row.storyboard_json)
+    return {"id": row.id, "version": row.version,
+            "storyboard": storyboard.model_dump(by_alias=True),
             "created_at": row.created_at}
 
 @router.put("/projects/{project_id}/storyboard")
@@ -173,7 +184,7 @@ async def save_storyboard(project_id: str, payload: StoryboardSave, db: AsyncSes
     current = await db.scalar(select(func.max(StoryboardVersion.version)).where(
         StoryboardVersion.project_id == project_id))
     row = StoryboardVersion(project_id=project_id, version=(current or 0)+1,
-                            storyboard_json=payload.storyboard.model_dump())
+                            storyboard_json=payload.storyboard.model_dump(by_alias=True))
     db.add(row)
     await db.commit()
     await db.refresh(row)

@@ -10,14 +10,16 @@ from httpx import ASGITransport, AsyncClient
 
 from app.db import Base, engine
 from app.main import app
+from app.schemas import Storyboard
 from app.services.render_service import RenderService, render_output_path
 from app.services.renderers.hyperframes import (
     ASPECT_RATIOS,
     resolve_resolution,
-    scene_progress,
+    shot_progress,
 )
 
-STORYBOARD = {
+# v1 扁平结构，经 pydantic 归一化为 v2 后交给渲染器（渲染器只消费 v2 形状）。
+STORYBOARD = Storyboard.model_validate({
     "title": "黑洞是什么",
     "total_duration": 6,
     "scenes": [
@@ -44,7 +46,7 @@ STORYBOARD = {
             "assets": [],
         },
     ],
-}
+}).model_dump(by_alias=True)
 
 
 @pytest.fixture(autouse=True)
@@ -71,21 +73,23 @@ async def test_render_subtitle_card_pipeline(tmp_path):
     assert output.is_file()
     assert output.stat().st_size > 0
     assert result["scenes"] == 2
+    # v1 扁平输入归一化后：每个场景合成 1 个镜头
+    assert result["shots"] == 2
     assert result["duration"] == pytest.approx(6)
     assert (result["width"], result["height"]) == ASPECT_RATIOS["16:9"]
-    # 任务进度推进逻辑：场景循环 20→90，最后进入合成阶段
-    assert events[0] == (20, "渲染场景 1/2")
-    assert events[1] == (55, "渲染场景 2/2")
+    # 任务进度推进逻辑：镜头循环 20→90，最后进入合成阶段
+    assert events[0] == (20, "渲染镜头 1/2")
+    assert events[1] == (55, "渲染镜头 2/2")
     assert events[-1] == (90, "合成视频片段")
     assert [p for p, _ in events] == sorted(p for p, _ in events)
 
 
-def test_scene_progress_mapping():
-    assert scene_progress(0, 1) == 20
-    assert scene_progress(0, 6) == 20
-    assert scene_progress(3, 6) == 55
-    assert scene_progress(6, 6) == 90
-    assert scene_progress(100, 1) == 90
+def test_shot_progress_mapping():
+    assert shot_progress(0, 1) == 20
+    assert shot_progress(0, 6) == 20
+    assert shot_progress(3, 6) == 55
+    assert shot_progress(6, 6) == 90
+    assert shot_progress(100, 1) == 90
 
 
 def test_resolve_resolution():

@@ -65,12 +65,32 @@ async def run_generation(task_id: str):
                 raise ValueError("请先完成知识内容生成，再生成分镜。")
             await set_task(task_id, progress=20, current_step="根据旁白生成分镜")
             result, model, usage = await complete_json(
-                "你是专业科普视频分镜师。只返回 JSON。输出结构："
-                '{"title":"", "total_duration":60, "scenes":[{"scene_id":"scene_01",'
-                '"sequence":1,"duration":10,"narration":"","visual_description":"",'
-                '"visual_type":"illustration","camera":"", "text_overlays":[], "assets":[]}]}。'
-                "场景时长总和必须严格等于 total_duration，visual_type 只能是 "
-                "illustration/diagram/text/chart/footage/animation。",
+                "你是专业科普视频分镜师。只返回 JSON，输出 v2 分层分镜结构："
+                '{"title":"", "total_duration":60, "aspect_ratio":"16:9",'
+                '"audio":{"music_requirement":"", "music_ref":null, "sfx_notes":""},'
+                '"scenes":[{"scene_id":"scene_01", "sequence":1, "duration":10,'
+                '"narration":"", "visual_description":"", "visual_type":"illustration",'
+                '"shots":[{"shot_id":"scene_01-shot1", "sequence":1, "duration":10,'
+                '"narration_segment":"",'
+                '"camera":{"shot_size":"中景", "movement":"固定", "angle":"平视"},'
+                '"animation":{"enter":"fade", "loop":"none", "exit":"none", "easing":"ease-out"},'
+                '"subtitles":[{"text":"", "in":0, "out":10, "style":"caption"}],'
+                '"assets":[{"asset_id":"a1", "type":"image", "generation_method":"ai-image",'
+                '"requirement":"", "status":"pending", "ref":null}]}]}]}。'
+                "硬性约束：每场景 1-3 个镜头；每个场景的 shots 时长之和必须等于该场景 duration"
+                "（误差≤0.15s）；所有场景时长之和必须严格等于 total_duration。"
+                "visual_type 只能是 illustration/diagram/text/chart/footage/animation。"
+                "camera.shot_size 只能是 远景/全景/中景/近景/特写；camera.movement 只能是 "
+                "固定/推/拉/摇/移/跟；camera.angle 只能是 平视/俯视/仰视/侧视。"
+                "animation.enter 只能是 none/fade/fade-up/zoom-in/slide-left；"
+                "animation.loop 只能是 none/drift/pulse/sway；"
+                "animation.exit 只能是 none/fade/zoom-out；"
+                "animation.easing 只能是 linear/ease-out/ease-in-out/spring。"
+                "subtitles 按旁白分句给时间轴，in/out 是镜头内相对秒，必须 out>in 且 out≤shot.duration；"
+                "style 只能是 caption/emphasis。"
+                "assets 按画面需要给 requirement：type 大多为 image，"
+                "generation_method 只能是 ai-image/ai-video/stock/manual/none，"
+                "requirement 写清楚画面内容供未来文生图使用。",
                 f"项目：{project_data}\n知识内容：{latest.content_json}",
             )
             storyboard = Storyboard.model_validate(result)
@@ -79,7 +99,7 @@ async def run_generation(task_id: str):
                     StoryboardVersion.project_id == project_data["id"]
                 ))
                 db.add(StoryboardVersion(project_id=project_data["id"], version=(current or 0)+1,
-                                         storyboard_json=storyboard.model_dump()))
+                                         storyboard_json=storyboard.model_dump(by_alias=True)))
                 await db.commit()
         elif task.task_type == "render":
             async with SessionLocal() as db:
@@ -88,12 +108,14 @@ async def run_generation(task_id: str):
                 ).order_by(desc(StoryboardVersion.version)).limit(1))
             if not latest:
                 raise ValueError("尚无分镜版本，无法渲染视频。请先生成分镜。")
+            # 旧版本可能存的是 v1 扁平结构，先经 pydantic 归一化为 v2 再交给渲染器。
+            storyboard = Storyboard.model_validate(latest.storyboard_json)
 
             async def report_render_progress(progress: int, step: str):
                 await set_task(task_id, progress=progress, current_step=step)
 
             await RenderService().render_project(
-                project_data["id"], latest.storyboard_json,
+                project_data["id"], storyboard.model_dump(by_alias=True),
                 description=project_data["description"],
                 on_progress=report_render_progress,
             )
