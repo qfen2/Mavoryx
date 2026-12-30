@@ -4,3 +4,5 @@ __pycache__/
 mavoryx.db
 *.pyc
 .env
+data/
+tests/test_mavoryx.db

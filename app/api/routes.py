@@ -1,11 +1,13 @@
 import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
+from fastapi.responses import FileResponse
 from sqlalchemy import select, func, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion
 from app.schemas import ProjectCreate, ProjectUpdate, ProjectOut, TaskOut, GenerateRequest, StoryboardSave
 from app.services.generation import run_generation
+from app.services.render_service import render_output_path
 from app.core.config import settings
 
 router = APIRouter()
@@ -96,6 +98,25 @@ async def generate_content(project_id: str, payload: GenerateRequest | None = No
 async def generate_storyboard(project_id: str, db: AsyncSession = Depends(get_db)):
     if not await db.get(Project, project_id): raise HTTPException(404, "项目不存在")
     return await create_task(project_id, "storyboard", db)
+
+@router.post("/projects/{project_id}/render", response_model=TaskOut, status_code=202)
+async def render_project_video(project_id: str, db: AsyncSession = Depends(get_db)):
+    if not await db.get(Project, project_id):
+        raise HTTPException(404, "项目不存在")
+    has_storyboard = await db.scalar(select(StoryboardVersion.id).where(
+        StoryboardVersion.project_id == project_id).limit(1))
+    if not has_storyboard:
+        raise HTTPException(400, "尚无分镜版本，请先生成分镜再渲染")
+    return await create_task(project_id, "render", db)
+
+@router.get("/projects/{project_id}/video")
+async def get_project_video(project_id: str, db: AsyncSession = Depends(get_db)):
+    if not await db.get(Project, project_id):
+        raise HTTPException(404, "项目不存在")
+    path = render_output_path(project_id)
+    if not path.is_file():
+        raise HTTPException(404, "尚无渲染视频，请先发起渲染")
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 @router.get("/tasks/{task_id}", response_model=TaskOut)
 async def get_task(task_id: str, db: AsyncSession = Depends(get_db)):

@@ -1,10 +1,11 @@
 import asyncio
 from datetime import datetime, timezone
-from sqlalchemy import select, func
+from sqlalchemy import select, func, desc
 from app.db import SessionLocal
 from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion
 from app.schemas import Storyboard
 from app.services.llm import complete_json
+from app.services.render_service import RenderService
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -80,6 +81,22 @@ async def run_generation(task_id: str):
                 db.add(StoryboardVersion(project_id=project_data["id"], version=(current or 0)+1,
                                          storyboard_json=storyboard.model_dump()))
                 await db.commit()
+        elif task.task_type == "render":
+            async with SessionLocal() as db:
+                latest = await db.scalar(select(StoryboardVersion).where(
+                    StoryboardVersion.project_id == project_data["id"]
+                ).order_by(desc(StoryboardVersion.version)).limit(1))
+            if not latest:
+                raise ValueError("尚无分镜版本，无法渲染视频。请先生成分镜。")
+
+            async def report_render_progress(progress: int, step: str):
+                await set_task(task_id, progress=progress, current_step=step)
+
+            await RenderService().render_project(
+                project_data["id"], latest.storyboard_json,
+                description=project_data["description"],
+                on_progress=report_render_progress,
+            )
         else:
             raise ValueError(f"不支持的任务类型：{task.task_type}")
         await set_task(task_id, status="completed", progress=100, current_step="已完成",
