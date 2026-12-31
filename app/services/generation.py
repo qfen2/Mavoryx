@@ -219,6 +219,25 @@ async def run_generation(task_id: str):
             # 旧版本可能存的是 v1 扁平结构，先经 pydantic 归一化为 v2 再交给渲染器。
             storyboard = Storyboard.model_validate(latest.storyboard_json)
 
+            # M3.4：只读解析 ready 素材文件（永不触发 Provider/生成；无 ready 素材
+            # 的镜头由渲染器回退占位卡，渲染不阻塞）。
+            from app.services.assets.manager import storage as asset_storage
+            asset_files: dict[str, str] = {}
+            async with SessionLocal() as asset_db:
+                asset_rows = (await asset_db.execute(select(Asset).where(
+                    Asset.project_id == project_data["id"], Asset.status == "ready"
+                ))).scalars().all()
+            for a in asset_rows:
+                try:
+                    if a.file_path and asset_storage.file_exists(
+                        project_data["id"], a.id, a.file_path
+                    ):
+                        fname = a.file_path.rsplit("/", 1)[-1]
+                        asset_files[a.asset_id] = str(
+                            asset_storage.absolute_path(project_data["id"], a.id, fname))
+                except Exception:
+                    continue
+
             async def report_render_progress(progress: int, step: str):
                 await set_task(task_id, progress=progress, current_step=step)
 
@@ -226,6 +245,7 @@ async def run_generation(task_id: str):
                 project_data["id"], storyboard.model_dump(by_alias=True),
                 description=project_data["description"],
                 on_progress=report_render_progress,
+                asset_files=asset_files,
             )
         elif task.task_type == "asset":
             # M3.2 阶段 2：素材任务执行器。事务/并发语义见 docs/M3.2-plan.md §6.1——

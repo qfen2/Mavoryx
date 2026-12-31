@@ -331,15 +331,15 @@ async def test_render_service_consumes_v2(tmp_path):
     assert result["duration"] == pytest.approx(V2_STORYBOARD["total_duration"])
     assert (result["width"], result["height"]) == (1920, 1080)
 
-    # ffprobe 实测成片时长 == total_duration
+    # ffprobe 实测成片时长：M3.4 起多片段间 xfade(fade) 转场各重叠 0.4s，
+    # 故成片时长 = total_duration - (镜头数 - 1) * 0.4
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", str(output)],
         capture_output=True, text=True, check=True,
     )
-    assert float(probe.stdout.strip()) == pytest.approx(
-        V2_STORYBOARD["total_duration"], abs=0.2,
-    )
+    expected = V2_STORYBOARD["total_duration"] - (result["shots"] - 1) * 0.4
+    assert float(probe.stdout.strip()) == pytest.approx(expected, abs=0.2)
 
 
 @pytest.mark.asyncio

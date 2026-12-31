@@ -140,7 +140,8 @@ async def test_render_task_pipeline_completes(tmp_path, monkeypatch):
 
     output = tmp_path / "pipeline.mp4"
     monkeypatch.setattr(generation_module.RenderService, "render_project",
-                        lambda self, project_id, storyboard, *, description=None, on_progress=None:
+                        lambda self, project_id, storyboard, *, description=None, on_progress=None,
+                        asset_files=None:
                         _fake_render(storyboard, output, on_progress))
 
     async def _fake_render(storyboard, out, on_progress):

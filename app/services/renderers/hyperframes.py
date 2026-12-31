@@ -32,6 +32,20 @@ NARRATION_MAX_LINES = 6
 FPS = 30
 KEN_BURNS_ZOOM = 0.08  # 动效幅度小而克制：zoom 从 1.0 到 1.08
 KEN_BURNS_MOVEMENTS = ("推", "拉", "摇", "移", "跟")
+TRANSITION_DURATION = 0.4  # M3.4：片段间 xfade(fade) 转场时长（秒）
+
+
+def _cover_crop(image: Image.Image, width: int, height: int) -> Image.Image:
+    """cover 语义：等比放大至铺满目标尺寸，再居中裁切（不拉伸变形）。"""
+    src_w, src_h = image.size
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError("图片尺寸无效")
+    scale = max(width / src_w, height / src_h)
+    new_w, new_h = max(1, round(src_w * scale)), max(1, round(src_h * scale))
+    resized = image.resize((new_w, new_h), Image.LANCZOS)
+    left = (new_w - width) // 2
+    top = (new_h - height) // 2
+    return resized.crop((left, top, left + width, top + height))
 
 
 def shot_progress(index: int, total: int) -> int:
@@ -149,7 +163,12 @@ def _timecode(seconds: float) -> str:
 
 
 class HyperFramesRenderer(Renderer):
-    """字幕卡渲染管线：Pillow 绘制静态卡片，ffmpeg 编码与拼接。"""
+    """字幕卡渲染管线：Pillow 绘制静态卡片，ffmpeg 编码与拼接。
+
+    M3.4：镜头若有 ready 素材文件（asset_files 传入 asset_id → 绝对路径），
+    以 cover 裁切的真实图片为底图并在底部安全带叠加字幕（字幕层在素材之上）；
+    无 ready 素材则回退 v0 占位字幕卡。多片段间用 ffmpeg xfade(fade) 转场。
+    """
 
     async def render(
         self,
@@ -158,6 +177,7 @@ class HyperFramesRenderer(Renderer):
         *,
         description: str | None = None,
         on_progress: ProgressCallback | None = None,
+        asset_files: dict[str, str] | None = None,
     ) -> dict:
         scenes = storyboard.get("scenes") or []
         if not scenes:
@@ -180,9 +200,12 @@ class HyperFramesRenderer(Renderer):
                 await on_progress(progress, step)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        assets_used = 0
+        transitions = 0
         with tempfile.TemporaryDirectory(prefix="hyperframes-") as tmp:
             work = Path(tmp)
             segments: list[Path] = []
+            durations: list[float] = []
             cumulative = 0.0
             for index, (scene_index, shot_no, shots_in_scene, scene, shot) in enumerate(shot_cards):
                 duration = float(shot.get("duration") or 0)
@@ -195,18 +218,37 @@ class HyperFramesRenderer(Renderer):
                 segment_path = work / f"shot_{index:03d}.mp4"
                 camera = shot.get("camera") or {}
                 movement = str(camera.get("movement") or "固定")
-                await asyncio.to_thread(
+                # 该镜头首个 ready 素材作为底图（无则 placeholder）
+                base_image = None
+                for spec in shot.get("assets") or []:
+                    if isinstance(spec, dict):
+                        path = (asset_files or {}).get(str(spec.get("asset_id") or ""))
+                        if path:
+                            base_image = path
+                            break
+                used_image = await asyncio.to_thread(
                     self._draw_shot_card,
                     storyboard, scene, scene_index, shot, shot_no,
                     len(scenes), shots_in_scene, width, height, t_in, t_out, frame_path,
+                    base_image,
                 )
+                if used_image:
+                    assets_used += 1
                 await asyncio.to_thread(
                     self._encode_segment,
                     frame_path, segment_path, duration, width, height, movement,
                 )
                 segments.append(segment_path)
+                durations.append(duration)
             await report(90, "合成视频片段")
-            await asyncio.to_thread(self._concat_segments, segments, work / "concat.txt", output_path)
+            if len(segments) >= 2:
+                transitions = await asyncio.to_thread(
+                    self._xfade_segments, segments, durations, work, output_path,
+                )
+            else:
+                await asyncio.to_thread(
+                    self._concat_segments, segments, work / "concat.txt", output_path,
+                )
         return {
             "output_path": str(output_path),
             "width": width,
@@ -214,6 +256,8 @@ class HyperFramesRenderer(Renderer):
             "scenes": len(scenes),
             "shots": total,
             "duration": cumulative,
+            "assets_used": assets_used,
+            "transitions": transitions,
         }
 
     # ---- 同步绘制 / 编码段（通过 asyncio.to_thread 调用，避免阻塞事件循环） ----
@@ -232,7 +276,23 @@ class HyperFramesRenderer(Renderer):
         t_in: float,
         t_out: float,
         frame_path: Path,
-    ) -> None:
+        base_image: str | None = None,
+    ) -> bool:
+        """绘制镜头帧；返回 True 表示使用了真实素材底图卡，False 为占位字幕卡。"""
+        # M3.4：有 ready 素材底图 → 真实图片卡（cover 裁切 + 底部安全带字幕）；
+        # 图片读取/解码失败则静默回退占位字幕卡（渲染不因素材文件损坏而失败）。
+        if base_image:
+            try:
+                with Image.open(base_image) as source:
+                    base = _cover_crop(source.convert("RGB"), width, height)
+            except Exception:  # noqa: BLE001 - 损坏/不可读素材回退占位卡
+                base = None
+            if base is not None:
+                self._draw_image_card(
+                    scene, scene_index, shot, shot_no, scene_total,
+                    shots_in_scene, width, height, base, frame_path,
+                )
+                return True
         image = Image.new("RGB", (width, height), BACKGROUND_COLOR)
         draw = ImageDraw.Draw(image)
         center_x = width / 2
@@ -294,6 +354,39 @@ class HyperFramesRenderer(Renderer):
 
         frame_path.parent.mkdir(parents=True, exist_ok=True)
         image.save(frame_path, format="PNG")
+        return False
+
+    def _draw_image_card(
+        self, scene: dict, scene_index: int, shot: dict, shot_no: int,
+        scene_total: int, shots_in_scene: int, width: int, height: int,
+        base: Image.Image, frame_path: Path,
+    ) -> None:
+        """真实素材底图卡：全幅 cover 图 + 底部半透明安全带字幕（字幕在素材之上）。"""
+        image = base.convert("RGBA")
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        band_top = int(height * 0.62)
+        odraw.rectangle([0, band_top, width, height], fill=(23, 19, 16, 205))
+        image = Image.alpha_composite(image, overlay).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        center_x = width / 2
+        number_font = _load_font(int(width * 0.034), bold=True)
+        body_font = _load_font(int(width * 0.036))
+        draw.text(
+            (center_x, band_top + height * 0.055),
+            f"场景 {scene_index + 1:02d}/{scene_total:02d} · 镜头 {shot_no:02d}/{shots_in_scene:02d}",
+            font=number_font, fill=ACCENT_COLOR, anchor="mm",
+        )
+        lines = _shot_subtitle_lines(shot, scene)
+        line_height = int(width * 0.036 * 1.7)
+        block_top = band_top + height * 0.135
+        for offset, line in enumerate(lines):
+            draw.text(
+                (center_x, block_top + offset * line_height), line,
+                font=body_font, fill=TEXT_COLOR, anchor="mm",
+            )
+        frame_path.parent.mkdir(parents=True, exist_ok=True)
+        image.save(frame_path, format="PNG")
 
     def _encode_segment(
         self,
@@ -333,6 +426,42 @@ class HyperFramesRenderer(Renderer):
                 str(segment_path),
             ]
         self._run_subprocess(cmd)
+
+    def _xfade_segments(
+        self, segments: list[Path], durations: list[float], work: Path, output_path: Path,
+    ) -> int:
+        """链式 xfade(fade) 转场拼接并重编码；返回实际转场数。
+
+        任一片段时长不足以容纳转场（≤ 转场时长 + 50ms 余量）时退回直接拼接，
+        保证短视频镜头不会 ffmpeg 报错。
+        """
+        x = TRANSITION_DURATION
+        if any(d <= x + 0.05 for d in durations):
+            self._concat_segments(segments, work / "concat.txt", output_path)
+            return 0
+        cmd: list[str] = ["ffmpeg", "-y", "-loglevel", "error"]
+        for seg in segments:
+            cmd += ["-i", str(seg)]
+        parts: list[str] = []
+        prev = "[0:v]"
+        acc = durations[0]
+        for i in range(1, len(segments)):
+            offset = acc - x
+            out = f"[v{i:02d}]"
+            parts.append(
+                f"{prev}[{i}:v]xfade=transition=fade:duration={x}:offset={offset:.3f}{out}"
+            )
+            prev = out
+            acc = acc + durations[i] - x
+        cmd += [
+            "-filter_complex", ";".join(parts),
+            "-map", prev,
+            "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
+            "-r", str(FPS), "-movflags", "+faststart",
+            str(output_path),
+        ]
+        self._run_subprocess(cmd)
+        return len(segments) - 1
 
     def _concat_segments(self, segments: list[Path], list_path: Path, output_path: Path) -> None:
         list_path.write_text(

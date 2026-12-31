@@ -30,10 +30,12 @@ class RenderService(Renderer):
         *,
         description: str | None = None,
         on_progress: ProgressCallback | None = None,
+        asset_files: dict[str, str] | None = None,
     ) -> dict:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         return await self._renderer.render(
             storyboard, output_path, description=description, on_progress=on_progress,
+            asset_files=asset_files,
         )
 
     async def render_project(
@@ -43,10 +45,12 @@ class RenderService(Renderer):
         *,
         description: str | None = None,
         on_progress: ProgressCallback | None = None,
+        asset_files: dict[str, str] | None = None,
     ) -> dict:
         return await self.render(
             storyboard,
             render_output_path(project_id),
             description=description,
             on_progress=on_progress,
+            asset_files=asset_files,
         )
