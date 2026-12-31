@@ -1,14 +1,22 @@
 """增量数据库迁移：不重建库、不动数据（除声明要去重的行）。
 
-当前唯一迁移项：为 storyboard_versions 补 (project_id, version) 唯一约束。
-- 幂等：启动时检查，已迁移则跳过（可安全反复执行）。
-- 先查重删除重复行（保留每组最大 rowid 的一行），再建约束——必须先于建约束执行。
-- SQLite 走「建新表 → INSERT SELECT → DROP 旧表 → RENAME」路径（SQLite 的
-  ALTER TABLE 无法直接 ADD CONSTRAINT）；整个重建在一个事务内完成。
-- PostgreSQL 分支：SQLite 不支持 ADD CONSTRAINT，PG 上应走
-  `ALTER TABLE storyboard_versions ADD CONSTRAINT uq_storyboard_versions_project_version
-  UNIQUE (project_id, version)`（先按 (project_id, version) 去重保留每组最新一行，
-  可用 ctid 比较）。当前部署以 SQLite 为主，PG 路径仅留判断分支与注释，不在此执行。
+迁移项：
+1. storyboard_versions 补 (project_id, version) 唯一约束（M2.5）。
+   - 幂等：启动时检查，已迁移则跳过（可安全反复执行）。
+   - 先查重删除重复行（保留每组最大 rowid 的一行），再建约束——必须先于建约束执行。
+   - SQLite 走「建新表 → INSERT SELECT → DROP 旧表 → RENAME」路径（SQLite 的
+     ALTER TABLE 无法直接 ADD CONSTRAINT）；整个重建在一个事务内完成。
+   - PostgreSQL 分支：SQLite 不支持 ADD CONSTRAINT，PG 上应走
+     `ALTER TABLE storyboard_versions ADD CONSTRAINT uq_storyboard_versions_project_version
+     UNIQUE (project_id, version)`（先按 (project_id, version) 去重保留每组最新一行，
+     可用 ctid 比较）。当前部署以 SQLite 为主，PG 路径仅留判断分支与注释，不在此执行。
+2. generation_tasks 补 asset_id / task_payload 两个可空列（M3.1：任务↔素材关联；
+   M3.2 阶段 2：task_payload 批量任务载荷 JSON，SQLite 用 TEXT 存 JSON 串）。
+   - SQLite: PRAGMA table_info 逐列检查后 ALTER TABLE ADD COLUMN（幂等，每列独立补）。
+   - PG: ALTER TABLE ADD COLUMN 本身幂等（IF NOT EXISTS 语义可用 DO 块包裹），
+     当前部署以 SQLite 为主，非 SQLite 方言跳过并留注释。
+
+assets / asset_shot_links 为全新表，由 Base.metadata.create_all 创建，无需迁移。
 """
 
 import logging
@@ -105,3 +113,51 @@ async def ensure_storyboard_version_constraint(engine: AsyncEngine) -> bool:
         for statement in _REBUILD_SQL:
             await conn.execute(text(statement))
         return True
+
+
+_TASK_TABLE = "generation_tasks"
+_TASK_COL = "asset_id"
+_TASK_COL_PAYLOAD = "task_payload"
+
+async def ensure_generation_tasks_asset_id(engine: AsyncEngine) -> bool:
+    """为 generation_tasks 补 asset_id / task_payload 两个可空列（幂等；SQLite 路径）。
+
+    - asset_id：任务↔单个素材关联（M3.1）。
+    - task_payload：批量任务载荷 JSON，素材批量任务存 {"asset_ids": [...]}
+      （M3.2 阶段 2）。SQLite 以 TEXT 存 JSON 串（ALTER TABLE ADD COLUMN
+      task_payload TEXT），SQLAlchemy JSON 类型读写兼容（读写均走 JSON 序列化）。
+    - 已迁移 asset_id 的旧库再跑时，只补缺的列（每列独立 PRAGMA table_info 检查）。
+    - 返回 True 表示本次执行了迁移（至少补了一列），False 表示无需迁移。
+
+    assets / asset_shot_links 为全新表，由 create_all 创建，无需迁移。
+    """
+    if engine.dialect.name != "sqlite":
+        logger.info(
+            "非 SQLite 方言（%s），跳过 generation_tasks.asset_id/task_payload 迁移",
+            engine.dialect.name,
+        )
+        return False
+    async with engine.begin() as conn:
+        exists = (await conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='generation_tasks'"
+        )).first()
+        if not exists:
+            return False
+        existing = {
+            col[1]
+            for col in (await conn.exec_driver_sql(f"PRAGMA table_info('{_TASK_TABLE}')")).fetchall()
+        }
+        migrated = False
+        if _TASK_COL not in existing:
+            await conn.exec_driver_sql(
+                f"ALTER TABLE {_TASK_TABLE} ADD COLUMN {_TASK_COL} VARCHAR(36)"
+            )
+            logger.info("generation_tasks 补 asset_id 列完成")
+            migrated = True
+        if _TASK_COL_PAYLOAD not in existing:
+            await conn.exec_driver_sql(
+                f"ALTER TABLE {_TASK_TABLE} ADD COLUMN {_TASK_COL_PAYLOAD} TEXT"
+            )
+            logger.info("generation_tasks 补 task_payload 列完成")
+            migrated = True
+        return migrated

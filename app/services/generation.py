@@ -61,6 +61,21 @@ async def set_task(task_id: str, **values):
                 setattr(task, key, value)
             await db.commit()
 
+
+# M3.2 阶段 2：Seedream Provider 惰性单例。SeedreamProvider 构造时会校验 API Key，
+# 缺 key 直接抛 ProviderError——惰性创建保证无 key 环境 import 本模块不失败，
+# 仅在真正进入 asset 分支时才触发。测试可 monkeypatch generation._get_asset_provider。
+_asset_provider_singleton = None
+
+
+def _get_asset_provider():
+    global _asset_provider_singleton
+    if _asset_provider_singleton is None:
+        from app.services.assets.providers.seedream import SeedreamProvider
+
+        _asset_provider_singleton = SeedreamProvider()
+    return _asset_provider_singleton
+
 async def run_generation(task_id: str):
     async with SessionLocal() as db:
         task = await db.get(GenerationTask, task_id)
@@ -79,6 +94,10 @@ async def run_generation(task_id: str):
         task.progress = 5
         task.current_step = "准备生成参数"
         task.started_at = utcnow()
+        # M3.2 阶段 2：素材清单须在顶部 session 关闭前取出存局部变量，
+        # 分支内不再依赖已 detach 的 task 行属性。
+        task_asset_id = task.asset_id
+        task_payload = task.task_payload
         await db.commit()
 
     try:
@@ -164,6 +183,106 @@ async def run_generation(task_id: str):
                 description=project_data["description"],
                 on_progress=report_render_progress,
             )
+        elif task.task_type == "asset":
+            # M3.2 阶段 2：素材任务执行器。事务/并发语义见 docs/M3.2-plan.md §6.1——
+            # 逐 asset 独立事务（每个 asset 完成即 commit），单个失败不阻断后续，
+            # 允许部分成功；不触碰 storyboard 表（素材与分镜路径零耦合）。
+            # 依赖一律分支内惰性 import，避免与 assets 包的循环导入。
+            from app.services.assets.manager import (
+                AssetManager,
+                AssetNotFoundError,
+                InvalidAssetStateError,
+                storage,
+            )
+            from app.services.assets.providers.base import (
+                ImageGenRequest,
+                ProviderContentBlocked,
+            )
+
+            payload_ids = (task_payload or {}).get("asset_ids")
+            asset_ids = (
+                list(payload_ids) if payload_ids
+                else ([task_asset_id] if task_asset_id else [])
+            )
+            project_id = project_data["id"]
+            mgr = AssetManager()
+            provider = _get_asset_provider()
+            total = len(asset_ids)
+            ok_count = 0
+            fail_msgs: list[str] = []
+            for idx, aid in enumerate(asset_ids):
+                try:
+                    async with SessionLocal() as db:
+                        asset_row = await mgr.get_asset(db, project_id, aid)
+                        await mgr.mark_generating(db, project_id, aid)
+                        await db.commit()  # generating 先落库：进程中断可被启动对账接管
+                except AssetNotFoundError:
+                    fail_msgs.append(f"{aid}: 素材不存在")
+                    continue
+                except InvalidAssetStateError as exc:
+                    fail_msgs.append(f"{aid}: {str(exc)[:200]}")
+                    continue
+                try:
+                    prompt = asset_row.prompt
+                    if not prompt:
+                        raise ValueError("prompt 为空，无法生成")
+                    result = await provider.generate(
+                        ImageGenRequest(prompt=prompt, size=None, seed=asset_row.seed)
+                    )
+                    ext = {"image/png": "png", "image/jpeg": "jpg"}.get(
+                        result.content_type, "img"
+                    )
+                    async with SessionLocal() as db:
+                        saved = storage.save_file(
+                            project_id, aid, result.image_bytes, ext
+                        )
+                        await mgr.mark_ready(
+                            db, project_id, aid, saved,
+                            provider="seedream",
+                            model=result.model,
+                            generation_params=result.model_params,
+                            seed=result.seed,
+                        )
+                        await db.commit()
+                    ok_count += 1
+                    await set_task(
+                        task_id,
+                        progress=20 + int(70 * (idx + 1) / total),
+                        current_step=f"素材 {idx + 1}/{total} 完成",
+                    )
+                except asyncio.CancelledError:
+                    # plan §6.3 三件事：素材行 generating→cancelled、任务行
+                    # cancelled、re-raise 不吞取消信号（禁 bare except 吞取消）。
+                    async with SessionLocal() as db:
+                        try:
+                            await mgr.set_status(db, project_id, aid, "cancelled")
+                            await db.commit()
+                        except Exception:
+                            pass  # 状态机拒绝（非 generating）时不覆盖，任务行照常置 cancelled
+                    await set_task(task_id, status="cancelled", current_step="已取消",
+                                   completed_at=utcnow())
+                    raise
+                except Exception as exc:
+                    msg = str(exc)[:500]
+                    if isinstance(exc, ProviderContentBlocked):
+                        msg = f"内容审核拒绝，需人工修改需求后重试：{msg}"
+                    async with SessionLocal() as db:
+                        try:
+                            await mgr.mark_failed(db, project_id, aid, msg)
+                            await db.commit()
+                        except InvalidAssetStateError:
+                            await db.rollback()
+                    fail_msgs.append(f"{aid}: {msg}")
+            if ok_count != total:
+                # plan §6.1：存在失败 → 任务 failed，current_step 注明「N/M 成功」。
+                await set_task(
+                    task_id, status="failed", progress=0,
+                    error_message=f"{ok_count}/{total} 成功；" + "; ".join(fail_msgs)[:800],
+                    current_step=f"{ok_count}/{total} 成功",
+                    completed_at=utcnow(),
+                )
+                return
+            # 全部成功：落到 try 尾部统一 completed（progress=100，已完成）。
         else:
             raise ValueError(f"不支持的任务类型：{task.task_type}")
         await set_task(task_id, status="completed", progress=100, current_step="已完成",

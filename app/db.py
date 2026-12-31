@@ -13,6 +13,9 @@ async def get_db():
         yield session
 
 async def init_db():
-    from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion  # noqa
+    from app.models import (  # noqa
+        Project, GenerationTask, GeneratedContent, StoryboardVersion,
+        Asset, AssetShotLink,
+    )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
