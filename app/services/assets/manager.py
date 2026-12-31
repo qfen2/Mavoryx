@@ -16,7 +16,7 @@ from app.models import Asset, AssetShotLink, Project
 from app.services.assets import lifecycle
 from app.services.assets.lifecycle import ASSET_STATUSES
 from app.services.assets.schemas import AssetCreate, AssetUpdate
-from app.services.assets.storage import LocalFileStorage, SavedFile, StorageError, _validate_id
+from app.services.assets.storage import LocalFileStorage, PathSafetyError, SavedFile, StorageError, _validate_id
 
 # 模块级单例：root 默认 Path("data")/"assets" 为相对路径，运行时以服务进程
 # CWD 为准（与 render_service 的 data/renders 约定一致），不改其默认值。
@@ -278,6 +278,95 @@ class AssetManager:
         storage.delete_dir(project_id, asset_db_id)
         await db.delete(row)
         await db.flush()
+
+    async def sync_from_storyboard(self, db: AsyncSession, project_id: str) -> dict:
+        """扫描最新分镜，按规则为 ai-image 素材规格幂等建/补 Asset 行并建 Shot 关联。
+
+        规则（roadmap §5.1）：仅 generation_method == "ai-image" 的 AssetSpec 进入
+        素材体系；undecided/stock/manual/none 跳过。不 commit（路由层提交）。
+        返回 {"created": n, "updated": m, "assets": [Asset, ...]}。
+        """
+        from app.models import StoryboardVersion
+        from app.schemas import Storyboard
+
+        latest = await db.scalar(
+            select(StoryboardVersion)
+            .where(StoryboardVersion.project_id == project_id)
+            .order_by(StoryboardVersion.version.desc())
+            .limit(1)
+        )
+        if latest is None:
+            return {"created": 0, "updated": 0, "assets": []}
+        storyboard = Storyboard.model_validate(latest.storyboard_json)
+        created = updated = 0
+        touched: dict[str, Asset] = {}
+        for scene in storyboard.scenes:
+            for shot in scene.shots:
+                for spec in shot.assets:
+                    if spec.generation_method != "ai-image":
+                        continue
+                    row = await db.scalar(select(Asset).where(
+                        Asset.project_id == project_id, Asset.asset_id == spec.asset_id))
+                    if row is None:
+                        row = Asset(
+                            project_id=project_id, asset_id=spec.asset_id,
+                            status="pending", asset_type=spec.type,
+                            generation_method=spec.generation_method,
+                            prompt=(spec.requirement or None),
+                        )
+                        db.add(row)
+                        await db.flush()
+                        created += 1
+                    elif not row.prompt and spec.requirement:
+                        row.prompt = spec.requirement
+                        updated += 1
+                    link = await db.scalar(select(AssetShotLink).where(
+                        AssetShotLink.asset_db_id == row.id,
+                        AssetShotLink.shot_id == shot.shot_id))
+                    if link is None:
+                        try:
+                            _validate_id(shot.shot_id)
+                        except PathSafetyError:
+                            touched[row.id] = row
+                            continue
+                        db.add(AssetShotLink(
+                            project_id=project_id, asset_db_id=row.id, shot_id=shot.shot_id))
+                        await db.flush()
+                        updated += 1
+                    touched[row.id] = row
+        return {"created": created, "updated": updated, "assets": list(touched.values())}
+
+    async def upload_file(
+        self, db: AsyncSession, project_id: str, asset_db_id: str,
+        data: bytes, filename: str,
+    ) -> Asset:
+        """手动上传/替换素材：落盘并置 ready（manual 路径）。
+
+        generating 锁死；扩展名只允许 png/jpg/jpeg/webp。
+        """
+        row = await self.get_asset(db, project_id, asset_db_id)
+        if row.status == "generating":
+            raise AssetLockedError(asset_db_id)
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext not in ("png", "jpg", "jpeg", "webp"):
+            raise PathSafetyError(f"unsupported upload extension: {filename!r}")
+        try:
+            lifecycle.validate_transition(row.status, "ready")
+        except lifecycle.IllegalAssetTransition as exc:
+            raise InvalidAssetStateError(exc) from exc
+        saved = storage.save_file(project_id, asset_db_id, data, ext)
+        row.status = "ready"
+        row.file_path = saved.relative_path
+        row.mime_type = saved.mime_type
+        row.file_size = saved.size
+        row.width = saved.width
+        row.height = saved.height
+        row.provider = "manual-upload"
+        row.model = None
+        row.generation_params = {"source": "manual-upload", "filename": filename}
+        row.error_message = None
+        await db.flush()
+        return row
 
 
 async def reconcile_stale_generating(db: AsyncSession) -> list[str]:

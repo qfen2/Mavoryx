@@ -1,7 +1,7 @@
 import asyncio
 import functools
 
-from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Response, File, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select, func, desc
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -439,3 +439,45 @@ async def generate_asset(asset_id: str, db: AsyncSession = Depends(get_db)):
     if row.status == "failed":
         row = await _asset_manager.prepare_retry(db, row.project_id, asset_id)
     return await create_task(row.project_id, "asset", db, asset_id=asset_id)
+
+
+# ---------------------------------------------------------------------------
+# 素材编辑端点（M3.3）：扫描识别 + 手动上传替换。
+# ---------------------------------------------------------------------------
+
+_MAX_UPLOAD_BYTES = 30 * 1024 * 1024  # 30 MiB
+
+@router.post("/projects/{project_id}/assets/scan")
+@_translate_asset_errors
+async def scan_project_assets(project_id: str, db: AsyncSession = Depends(get_db)):
+    """扫描最新分镜的 ai-image 素材规格，幂等建/补 DB Asset 行并建 Shot 关联。
+
+    可重复调用（幂等）；只为 generation_method == "ai-image" 的规格建行，
+    undecided/stock/manual/none 跳过（roadmap §5.1）。
+    """
+    if not await db.get(Project, project_id):
+        raise HTTPException(404, "项目不存在")
+    result = await _asset_manager.sync_from_storyboard(db, project_id)
+    await db.commit()
+    return {
+        "created": result["created"],
+        "updated": result["updated"],
+        "items": [AssetOut.model_validate(row) for row in result["assets"]],
+    }
+
+@router.put("/assets/{asset_id}/file", response_model=AssetOut)
+@_translate_asset_errors
+async def upload_asset_file(asset_id: str, file: UploadFile = File(...),
+                            db: AsyncSession = Depends(get_db)):
+    """手动上传/替换素材文件：本地图片落盘并置 ready（manual 路径）。"""
+    row = await _get_asset_row(db, asset_id)
+    data = await file.read()
+    if len(data) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "上传文件超过 30MB 上限")
+    if not data:
+        raise HTTPException(400, "上传文件为空")
+    updated = await _asset_manager.upload_file(
+        db, row.project_id, asset_id, data, file.filename or "")
+    await db.commit()
+    await db.refresh(updated)
+    return AssetOut.model_validate(updated)

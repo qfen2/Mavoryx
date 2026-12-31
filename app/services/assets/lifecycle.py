@@ -10,12 +10,15 @@ ASSET_STATUSES = ("pending", "generating", "ready", "failed", "cancelled")
 
 # 合法转移表：
 # - ready -> pending 仅限「显式重生成准备」（用户发起 retry / regenerate）；
-# - ready -> failed 仅限「文件缺失检测路径」（磁盘校验发现文件丢失/损坏）。
+# - ready -> failed 仅限「文件缺失检测路径」（磁盘校验发现文件丢失/损坏）；
+# - pending/failed/cancelled -> ready 仅限「手动上传/替换路径」（M3.3
+#   manager.upload_file：用户本地图片直接落盘置 ready）；生成路径仍走
+#   generating -> ready，不经这三条。
 _TRANSITIONS: dict[str, tuple[str, ...]] = {
-    "pending": ("generating", "cancelled"),
+    "pending": ("generating", "cancelled", "ready"),
     "generating": ("ready", "failed", "cancelled"),
-    "failed": ("pending", "cancelled"),
-    "cancelled": ("pending",),
+    "failed": ("pending", "cancelled", "ready"),
+    "cancelled": ("pending", "ready"),
     "ready": ("pending", "failed"),
 }
 

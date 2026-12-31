@@ -139,7 +139,9 @@ class TestAssetLifecycle:
         async with SessionLocal() as db:
             row = await mgr.create_asset(db, project_id, AssetCreate(asset_id="img-3"))
             with pytest.raises(InvalidAssetStateError):
-                await mgr.set_status(db, project_id, row.id, "ready")  # pending -> ready
+                # pending -> failed 非法（生成路径不直接 pending→failed；
+                # pending→ready 已随 M3.3 manual 上传路径合法化）
+                await mgr.set_status(db, project_id, row.id, "failed", error_message="x")
             row = await mgr.mark_generating(db, project_id, row.id)
             with pytest.raises(InvalidAssetStateError):
                 await mgr.set_status(db, project_id, row.id, "pending")  # generating -> pending

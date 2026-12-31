@@ -1,14 +1,58 @@
 import asyncio
+import logging
 import re
 from datetime import datetime, timezone
 from sqlalchemy import select, func, desc
 from sqlalchemy.exc import IntegrityError
 from app.db import SessionLocal
-from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion
+from app.models import Project, GenerationTask, GeneratedContent, StoryboardVersion, Asset
 from app.schemas import Storyboard
 from app.services.aspect import normalize_aspect, parse_aspect
 from app.services.llm import complete_json
 from app.services.render_service import RenderService
+
+logger = logging.getLogger(__name__)
+
+
+async def sync_assets_mirror(project_id: str) -> None:
+    """把 Asset 行状态/文件路径镜像回写 Storyboard 的 AssetSpec（M3.3）。
+
+    best-effort：任何失败只记日志，不影响任务终态（解耦约束 7）；
+    只有发生实际变化才写新版本（防版本稀释）。AssetSpec.status 无
+    cancelled 值，cancelled 映射为 pending。
+    """
+    try:
+        async with SessionLocal() as db:
+            latest = await db.scalar(select(StoryboardVersion).where(
+                StoryboardVersion.project_id == project_id
+            ).order_by(desc(StoryboardVersion.version)).limit(1))
+            if latest is None:
+                return
+            storyboard = Storyboard.model_validate(latest.storyboard_json)
+            rows = (await db.execute(
+                select(Asset).where(Asset.project_id == project_id)
+            )).scalars().all()
+            by_key = {a.asset_id: a for a in rows}
+            status_map = {"ready": "ready", "generating": "generating",
+                          "failed": "failed", "cancelled": "pending", "pending": "pending"}
+            changed = False
+            for scene in storyboard.scenes:
+                for shot in scene.shots:
+                    for spec in shot.assets:
+                        row = by_key.get(spec.asset_id)
+                        if row is None:
+                            continue
+                        new_status = status_map.get(row.status, "pending")
+                        new_ref = row.file_path if row.status == "ready" else None
+                        if spec.status != new_status or spec.ref != new_ref:
+                            spec.status = new_status
+                            spec.ref = new_ref
+                            changed = True
+            if changed:
+                await save_storyboard_version(
+                    db, project_id, storyboard.model_dump(by_alias=True))
+    except Exception:  # noqa: BLE001 - 回写失败不影响任务终态
+        logger.warning("素材镜像回写失败（不影响任务）：project=%s", project_id, exc_info=True)
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -261,6 +305,7 @@ async def run_generation(task_id: str):
                             pass  # 状态机拒绝（非 generating）时不覆盖，任务行照常置 cancelled
                     await set_task(task_id, status="cancelled", current_step="已取消",
                                    completed_at=utcnow())
+                    await sync_assets_mirror(project_id)
                     raise
                 except Exception as exc:
                     msg = str(exc)[:500]
@@ -273,6 +318,7 @@ async def run_generation(task_id: str):
                         except InvalidAssetStateError:
                             await db.rollback()
                     fail_msgs.append(f"{aid}: {msg}")
+            await sync_assets_mirror(project_id)
             if ok_count != total:
                 # plan §6.1：存在失败 → 任务 failed，current_step 注明「N/M 成功」。
                 await set_task(
